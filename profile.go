@@ -1,24 +1,31 @@
 package main
 
-// Parser for the text profiles written by the walrus profiler
+// Reader for the profiles written by the walrus profiler
 // (src/runtime/Profiler.cpp). Only the memory access data is kept.
 //
-//	page-shift <n> / segment-shift <n> / page-policy <name> <arg>
-//	snapshot <id> <instructions> <blocks> <records>
-//	  <blocks> block counter lines                  (skipped)
-//	  memory <mem> <seg> <n>                         plain profiles: <records> counts pages
-//	  memory <mem> <seg> <reads> <writes> <n>        page-policy profiles: <records> counts segments
-//	    n lines: <page in segment> <reads> <writes>
-//	stack <keep> <n>                                 followed by one line if n > 0 (skipped)
-//	memory <mem> <pages>                             trailer: memory size
-//	end
+// Version 7 has a text header ending in a "data" line, followed by binary
+// records <tag byte> <length varint> <body>. All numbers in a body are
+// unsigned LEB128 varints; slots and pages are delta coded (gap since the
+// previous entry + 1).
+//
+//	K keyframe: <first snapshot id> <snapshots>
+//	    per snapshot: <instructions>
+//	                  <blocks> (<slot gap> <count>)*
+//	                  <memories> (<memory> <pages> (<page gap> <reads> <writes>)*)*
+//	                  [stack feature: <keep> <n> <slot>*]
+//	    <exits> (<snapshot> <kind> <slot> <skipped>)*
+//	L layout:   <functions> <blocks> <memories>
+//	            (<index> <first slot> <blocks>)* <block length>* (<memory> <pages>)*
+//
+// Versions 5 and 6 are line based text; see profiletext.go.
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"os"
-	"strconv"
+	"slices"
 	"strings"
 )
 
@@ -48,12 +55,14 @@ type Snapshot struct {
 }
 
 type Profile struct {
+	Version      int
 	PageShift    uint
 	SegmentShift uint
-	PagePolicy   string // empty for profiles that record every page
+	PagePolicy   string   // empty for profiles that record every page
+	Features     []string // from the "features" header line
 	Snapshots    []Snapshot
 	MemoryPages  map[uint32]uint64 // memory size in pages
-	Complete     bool              // false if the file ends before "end"
+	Complete     bool              // false if the file ends before the trailer
 }
 
 // TotalInstructions returns the number of instructions covered by the profile.
@@ -65,6 +74,11 @@ func (p *Profile) TotalInstructions() uint64 {
 	return last.Start + last.Instructions
 }
 
+func (p *Profile) addSnapshot(s Snapshot) {
+	s.Start = p.TotalInstructions()
+	p.Snapshots = append(p.Snapshots, s)
+}
+
 func ReadProfile(path string) (*Profile, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -72,149 +86,209 @@ func ReadProfile(path string) (*Profile, error) {
 	}
 	defer f.Close()
 
-	r := newReader(f)
-	if header := r.next(); len(header) == 0 || header[0] != "walrus-profile" {
+	in := bufio.NewReaderSize(f, 1<<20)
+	header, _ := in.ReadString('\n')
+	var version int
+	if _, err := fmt.Sscanf(header, "walrus-profile %d", &version); err != nil {
 		return nil, fmt.Errorf("%s: not a walrus profile", path)
 	}
 
-	p := &Profile{PageShift: 12, SegmentShift: 10, MemoryPages: map[uint32]uint64{}}
-	for r.err == nil {
-		fields := r.next()
-		if fields == nil {
-			break // truncated profile: keep what was read
-		}
-		switch fields[0] {
-		case "page-shift":
-			p.PageShift = uint(r.uints(fields[1:], 1)[0])
-		case "segment-shift":
-			p.SegmentShift = uint(r.uints(fields[1:], 1)[0])
-		case "page-policy":
-			p.PagePolicy = strings.Join(fields[1:], " ")
-		case "snapshot":
-			p.readSnapshot(r, fields)
-		case "stack":
-			if r.uints(fields[1:], 2)[1] > 0 {
-				r.mustNext()
-			}
-		case "memory":
-			v := r.uints(fields[1:], 2)
-			p.MemoryPages[uint32(v[0])] = v[1]
-		case "end":
-			p.Complete = true
-			return p, nil
-		}
+	p := &Profile{Version: version, PageShift: 12, SegmentShift: 10, MemoryPages: map[uint32]uint64{}}
+	switch {
+	case version == 7:
+		err = p.readBinary(in)
+	case version < 7:
+		err = p.readText(in)
+	default:
+		err = fmt.Errorf("unsupported profile format %d", version)
 	}
-	if r.err != nil {
-		return nil, fmt.Errorf("%s: %v", path, r.err)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %v", path, err)
 	}
 	return p, nil
 }
 
-func (p *Profile) readSnapshot(r *reader, fields []string) {
-	v := r.uints(fields[1:], 4) // id, instructions, block lines, memory records
-	s := Snapshot{Start: p.TotalInstructions(), Instructions: v[1]}
-
-	for i := uint64(0); i < v[2]; i++ {
-		r.mustNext()
+func (p *Profile) readBinary(in *bufio.Reader) error {
+	for {
+		line, err := in.ReadString('\n')
+		if err != nil {
+			return errors.New("header has no data line")
+		}
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		if fields[0] == "data" {
+			break
+		}
+		if err := p.headerLine(fields); err != nil {
+			return err
+		}
 	}
 
-	for remaining := v[3]; remaining > 0 && r.err == nil; {
-		group := r.mustNext()
-		if group == nil {
+	for offset := 0; ; {
+		tag, err := in.ReadByte()
+		if err == io.EOF {
+			return nil // truncated profile: keep what was read
+		}
+		length, err := readVarint(in)
+		if err != nil {
+			return nil
+		}
+		body := make([]byte, length)
+		if _, err := io.ReadFull(in, body); err != nil {
+			return nil
+		}
+
+		d := &decoder{buf: body}
+		switch tag {
+		case 'K':
+			p.readKeyframe(d)
+		case 'L':
+			p.readLayout(d)
+		default:
+			return fmt.Errorf("unknown record %q at data offset %d", tag, offset)
+		}
+		if d.err == nil && d.pos != len(d.buf) {
+			d.err = fmt.Errorf("%d unread bytes", len(d.buf)-d.pos)
+		}
+		if d.err != nil {
+			return fmt.Errorf("record %q at data offset %d: %v", tag, offset, d.err)
+		}
+		offset += 1 + varintLen(length) + int(length)
+	}
+}
+
+func (p *Profile) readKeyframe(d *decoder) {
+	d.next() // first snapshot id
+	for range d.count() {
+		s := Snapshot{Instructions: d.next()}
+
+		for range d.count() { // block counters
+			d.next()
+			d.next()
+		}
+		for range d.count() {
+			memory := uint32(d.next())
+			page := uint64(0)
+			for range d.count() {
+				page += d.next()
+				s.Pages = append(s.Pages, PageAccess{memory, page, d.next(), d.next()})
+				page++
+			}
+		}
+		if slices.Contains(p.Features, "stack") {
+			d.next() // keep depth
+			for range d.count() {
+				d.next()
+			}
+		}
+		if d.err != nil {
 			return
 		}
-		if group[0] != "memory" {
-			r.fail("expected a memory record, got %q", group[0])
-			return
-		}
-
-		var memory, segment, n uint64
-		if p.PagePolicy != "" {
-			g := r.uints(group[1:], 5)
-			memory, segment, n = g[0], g[1], g[4]
-			if n == 0 {
-				s.Cold = append(s.Cold, SegmentTotal{uint32(memory), segment, g[2], g[3]})
-			}
-			remaining--
-		} else {
-			g := r.uints(group[1:], 3)
-			memory, segment, n = g[0], g[1], g[2]
-			if n > remaining {
-				r.fail("memory record has more pages than its snapshot")
-				return
-			}
-			remaining -= n
-		}
-
-		for i := uint64(0); i < n && r.err == nil; i++ {
-			e := r.uints(r.mustNext(), 3)
-			s.Pages = append(s.Pages, PageAccess{uint32(memory), segment<<p.SegmentShift | e[0], e[1], e[2]})
-		}
+		p.addSnapshot(s)
 	}
-	p.Snapshots = append(p.Snapshots, s)
-}
-
-// reader reads whitespace separated lines. The first error is kept in err;
-// after that every call returns zero values, so callers check err only once.
-type reader struct {
-	sc   *bufio.Scanner
-	line int
-	err  error
-}
-
-func newReader(f io.Reader) *reader {
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 1<<20), 1<<30) // stack lines can be long
-	return &reader{sc: sc}
-}
-
-func (r *reader) fail(format string, args ...any) {
-	if r.err == nil {
-		r.err = fmt.Errorf("line %d: %s", r.line, fmt.Sprintf(format, args...))
+	for range d.count() { // exits
+		d.next()
+		d.next()
+		d.next()
+		d.next()
 	}
 }
 
-// next returns the fields of the next non-empty line, or nil at the end.
-func (r *reader) next() []string {
-	if r.err != nil {
-		return nil
+func (p *Profile) readLayout(d *decoder) {
+	functions, blocks, memories := d.count(), d.count(), d.count()
+	for range 3*functions + blocks {
+		d.next()
 	}
-	for r.sc.Scan() {
-		r.line++
-		if fields := strings.Fields(r.sc.Text()); len(fields) > 0 {
-			return fields
-		}
+	for range memories {
+		memory := uint32(d.next())
+		p.MemoryPages[memory] = d.next()
 	}
-	r.err = r.sc.Err()
+	p.Complete = d.err == nil
+}
+
+// headerLine applies a "<key> <values...>" header line. Unknown keys are ignored.
+func (p *Profile) headerLine(fields []string) error {
+	var n uint
+	var err error
+	switch fields[0] {
+	case "page-shift":
+		_, err = fmt.Sscan(strings.Join(fields[1:], " "), &n)
+		p.PageShift = n
+	case "segment-shift":
+		_, err = fmt.Sscan(strings.Join(fields[1:], " "), &n)
+		p.SegmentShift = n
+	case "page-policy":
+		p.PagePolicy = strings.Join(fields[1:], " ")
+	case "features":
+		p.Features = fields[1:]
+	}
+	if err != nil {
+		return fmt.Errorf("bad %s header", fields[0])
+	}
 	return nil
 }
 
-// mustNext is next for lines that have to exist.
-func (r *reader) mustNext() []string {
-	fields := r.next()
-	if fields == nil {
-		r.fail("unexpected end of file")
-	}
-	return fields
+// decoder reads varints from a record body. The first error is kept in err;
+// after that every call returns 0, so callers check err only once.
+type decoder struct {
+	buf []byte
+	pos int
+	err error
 }
 
-// uints parses the first n fields as unsigned numbers.
-func (r *reader) uints(fields []string, n int) []uint64 {
-	v := make([]uint64, n)
-	if r.err != nil {
-		return v
-	}
-	if len(fields) < n {
-		r.fail("expected %d numbers, got %d fields", n, len(fields))
-		return v
-	}
-	for i := range v {
-		x, err := strconv.ParseUint(fields[i], 10, 64)
-		if err != nil {
-			r.fail("bad number %q", fields[i])
-			return v
+func (d *decoder) next() uint64 {
+	var v uint64
+	for shift := uint(0); d.err == nil; shift += 7 {
+		if d.pos >= len(d.buf) {
+			d.err = errors.New("record ends inside a value")
+		} else if shift > 63 {
+			d.err = errors.New("varint overflows 64 bits")
+		} else {
+			b := d.buf[d.pos]
+			d.pos++
+			v |= uint64(b&0x7f) << shift
+			if b < 0x80 {
+				return v
+			}
 		}
-		v[i] = x
 	}
-	return v
+	return 0
+}
+
+// count reads an item count. Every item takes at least one byte, so a count
+// larger than the rest of the record is an error (and never allocates).
+func (d *decoder) count() int {
+	n := d.next()
+	if d.err == nil && n > uint64(len(d.buf)-d.pos) {
+		d.err = fmt.Errorf("count %d exceeds the record", n)
+	}
+	if d.err != nil {
+		return 0
+	}
+	return int(n)
+}
+
+func readVarint(r io.ByteReader) (uint64, error) {
+	var v uint64
+	for shift := uint(0); shift < 64; shift += 7 {
+		b, err := r.ReadByte()
+		if err != nil {
+			return 0, err
+		}
+		v |= uint64(b&0x7f) << shift
+		if b < 0x80 {
+			return v, nil
+		}
+	}
+	return 0, errors.New("varint overflows 64 bits")
+}
+
+func varintLen(v uint64) int {
+	n := 1
+	for ; v >= 0x80; v >>= 7 {
+		n++
+	}
+	return n
 }

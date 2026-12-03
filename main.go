@@ -77,10 +77,14 @@ func run() error {
 		return err
 	}
 	if !p.Complete {
-		fmt.Fprintln(os.Stderr, "walrusmemvis: warning: profile has no end record (truncated?)")
+		fmt.Fprintln(os.Stderr, "walrusmemvis: warning: profile has no trailer (truncated?)")
 	}
 	if len(p.Snapshots) == 0 {
-		return fmt.Errorf("%s: no snapshots", input)
+		hint := ""
+		if p.Version >= 7 {
+			hint = " (was the profiler started with --profile or walrus.profile_start?)"
+		}
+		return fmt.Errorf("%s: no snapshots%s", input, hint)
 	}
 
 	opts := GridOptions{

@@ -2,6 +2,7 @@ package main
 
 import (
 	"image"
+	"image/color"
 	"math"
 )
 
@@ -25,6 +26,10 @@ const (
 	tickLen   = 5
 	barWidth  = 18
 	barGap    = 28 // between heatmap and colorbar
+
+	// bitmapScale is the resolution of the embedded bitmaps relative to
+	// their size in the SVG, so they stay sharp on HiDPI screens and zoom.
+	bitmapScale = 4
 )
 
 // Tick is an axis label at Pos in [0, 1] along the axis.
@@ -87,8 +92,8 @@ func drawGraph(cv *svgCanvas, g *Graph, width, height int) {
 	p, bar, lh := l.plot, l.bar, l.lineH
 
 	cv.FillRect(image.Rect(0, 0, width, height), th.Page)
-	cv.Bitmap(p, g.heatmap())
-	cv.Bitmap(bar, colorbarImage(256))
+	cv.Bitmap(p, g.heatmap(p.Dx()*bitmapScale, p.Dy()*bitmapScale))
+	cv.Bitmap(bar, colorbarImage(bar.Dx()*bitmapScale, bar.Dy()*bitmapScale))
 	cv.StrokeRect(p.Inset(-1), th.Axis)
 	cv.StrokeRect(bar.Inset(-1), th.Axis)
 
@@ -117,23 +122,36 @@ func drawGraph(cv *svgCanvas, g *Graph, width, height int) {
 	cv.VerticalText(pad+lh/2, (p.Min.Y+p.Max.Y)/2, g.YLabel, labelSize, th.Text)
 }
 
-// heatmap renders the grid with one pixel per cell, lowest address at the bottom.
-func (g *Graph) heatmap() *image.RGBA {
+// heatmap renders the grid at w x h pixels, lowest address at the bottom.
+// Each pixel takes the color of the cell under it (nearest neighbour), so
+// cell edges stay sharp even in viewers that smooth scaled images.
+func (g *Graph) heatmap(w, h int) *image.RGBA {
 	gr := g.Grid
-	img := image.NewRGBA(image.Rect(0, 0, gr.Cols, gr.Rows))
-	for row := range gr.Rows {
-		for col := range gr.Cols {
-			img.SetRGBA(col, gr.Rows-1-row, g.Colormap.Color(float64(gr.Cells[row][col])))
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	colors := make([]color.RGBA, gr.Cols) // colors of the current row
+	prev := -1
+	for y := range h {
+		if row := mulDiv(uint64(h-1-y), uint64(gr.Rows), uint64(h)); row != prev {
+			for col, v := range gr.Cells[row] {
+				colors[col] = g.Colormap.Color(float64(v))
+			}
+			prev = row
+		}
+		for x := range w {
+			img.SetRGBA(x, y, colors[mulDiv(uint64(x), uint64(gr.Cols), uint64(w))])
 		}
 	}
 	return img
 }
 
-// colorbarImage renders the color ramp one pixel wide, highest value at the top.
-func colorbarImage(height int) *image.RGBA {
-	img := image.NewRGBA(image.Rect(0, 0, 1, height))
-	for y := range height {
-		img.SetRGBA(0, y, rampColor(1-float64(y)/float64(max(height-1, 1))))
+// colorbarImage renders the color ramp at w x h pixels, highest value at the top.
+func colorbarImage(w, h int) *image.RGBA {
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := range h {
+		c := rampColor(1 - float64(y)/float64(max(h-1, 1)))
+		for x := range w {
+			img.SetRGBA(x, y, c)
+		}
 	}
 	return img
 }

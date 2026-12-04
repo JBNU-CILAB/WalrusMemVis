@@ -123,7 +123,7 @@ func (g *Graph) heatmap() *image.RGBA {
 	img := image.NewRGBA(image.Rect(0, 0, gr.Cols, gr.Rows))
 	for row := range gr.Rows {
 		for col := range gr.Cols {
-			img.SetRGBA(col, gr.Rows-1-row, g.Colormap.Color(gr.Cells[row][col]))
+			img.SetRGBA(col, gr.Rows-1-row, g.Colormap.Color(float64(gr.Cells[row][col])))
 		}
 	}
 	return img

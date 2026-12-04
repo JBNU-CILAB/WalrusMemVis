@@ -34,7 +34,6 @@ func run() error {
 	addrMin := fs.String("addr-min", "", "lowest address to show (bytes, e.g. 0x10000)")
 	addrMax := fs.String("addr-max", "", "highest address to show (bytes, exclusive)")
 	full := fs.Bool("full", false, "show the whole memory instead of trimming to the accessed range")
-	cold := fs.String("cold", "drop", "cold segments in page-policy profiles (totals only): drop or spread evenly over their pages")
 	theme := fs.String("theme", "dark", "color theme: dark or light")
 	font := fs.String("font", "sans-serif", "CSS font-family for labels, e.g. monospace or \"'Noto Sans', sans-serif\"")
 	title := fs.String("title", "", "chart title (default: derived from input)")
@@ -53,7 +52,6 @@ func run() error {
 		oneOf("kind", *kind, "all", "read", "write"),
 		oneOf("scale", *scale, "log", "linear"),
 		oneOf("x", *xaxis, "instructions", "snapshot"),
-		oneOf("cold", *cold, "drop", "spread"),
 		oneOf("theme", *theme, "dark", "light"),
 	} {
 		if err != nil {
@@ -80,11 +78,7 @@ func run() error {
 		fmt.Fprintln(os.Stderr, "walrusmemvis: warning: profile has no trailer (truncated?)")
 	}
 	if len(p.Snapshots) == 0 {
-		hint := ""
-		if p.Version >= 7 {
-			hint = " (was the profiler started with --profile or walrus.profile_start?)"
-		}
-		return fmt.Errorf("%s: no snapshots%s", input, hint)
+		return fmt.Errorf("%s: no snapshots (was the profiler started with --profile or walrus.profile_start?)", input)
 	}
 
 	opts := GridOptions{
@@ -94,7 +88,6 @@ func run() error {
 		BySnapshot: *xaxis == "snapshot",
 		PageLo:     lo >> p.PageShift,
 		Trim:       !*full && *addrMin == "",
-		SpreadCold: *cold == "spread",
 	}
 	if hi != 0 {
 		opts.PageHi = (hi + 1<<p.PageShift - 1) >> p.PageShift // round up to a page
@@ -155,10 +148,7 @@ func pickMemory(p *Profile, kind AccessKind, id int) (uint32, error) {
 	totals := map[uint32]uint64{}
 	for _, s := range p.Snapshots {
 		for _, a := range s.Pages {
-			totals[a.Memory] += kind.of(a.Reads, a.Writes)
-		}
-		for _, c := range s.Cold {
-			totals[c.Memory] += kind.of(c.Reads, c.Writes)
+			totals[a.Memory] += kind.of(a)
 		}
 	}
 	if len(totals) == 0 {
@@ -190,16 +180,6 @@ func printSummary(p *Profile, opts GridOptions, g *Grid) {
 	pageSize := uint64(1) << p.PageShift
 	fmt.Fprintf(os.Stderr, "snapshots: %d, instructions: %d, page size: %d B\n",
 		len(p.Snapshots), p.TotalInstructions(), pageSize)
-	if p.PagePolicy != "" {
-		fmt.Fprintf(os.Stderr, "page policy: %s\n", p.PagePolicy)
-	}
-	fmt.Fprintf(os.Stderr, "memory %d: %.0f accesses drawn, address 0x%X-0x%X, grid %dx%d (%.3g pages/row), max cell %.0f\n",
+	fmt.Fprintf(os.Stderr, "memory %d: %d accesses drawn, address 0x%X-0x%X, grid %dx%d (%.3g pages/row), max cell %d\n",
 		opts.Memory, g.Total, g.PageLo*pageSize, g.PageHi*pageSize, g.Cols, g.Rows, g.PagesPerRow, g.Max)
-	if g.ColdTotal > 0 {
-		what := "dropped (use -cold spread to draw them)"
-		if opts.SpreadCold {
-			what = "spread evenly over their segments"
-		}
-		fmt.Fprintf(os.Stderr, "cold segments: %d accesses without per-page counts, %s\n", g.ColdTotal, what)
-	}
 }

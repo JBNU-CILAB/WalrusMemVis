@@ -27,9 +27,6 @@ walrusmemvis [flags] walrus.profile
 # Whole memory, snapshot index on the x axis, linear color scale
 ./walrusmemvis -o full.svg -full -x snapshot -scale linear walrus.profile
 
-# Page-policy (sink/pcy) profile, including segments that only have totals
-./walrusmemvis -o sparse.svg -cold spread pcy.profile
-
 # Monospace labels
 ./walrusmemvis -o mono.svg -font monospace walrus.profile
 ```

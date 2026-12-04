@@ -129,13 +129,9 @@ type Colormap struct {
 	Background color.RGBA // color for zero
 }
 
+// newColormap starts the ramp at 1, the smallest non-zero count.
 func newColormap(g *Grid, log bool, bg color.RGBA) Colormap {
-	// Integer data starts the ramp at 1; spread cold segments can go lower.
-	lo := math.Min(1, g.Min)
-	if lo <= 0 {
-		lo = 1
-	}
-	return Colormap{Min: lo, Max: math.Max(g.Max, lo), Log: log, Background: bg}
+	return Colormap{Min: 1, Max: math.Max(float64(g.Max), 1), Log: log, Background: bg}
 }
 
 // Fraction returns the position of v on the ramp in [0, 1].
